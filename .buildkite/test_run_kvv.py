@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import tempfile
 import unittest
 import zipfile
@@ -127,6 +128,24 @@ class DeepSWEScoreTest(unittest.TestCase):
         result, problems = run_deepswe.score(self.job, 113)
         self.assertIsNone(result["score"])
         self.assertEqual(problems, ["0/113 tasks ran"])
+
+
+class DockerHostTest(unittest.TestCase):
+    def test_rootless_gateway_overrides_host_ip(self):
+        old = os.environ.get("DEEPSWE_DOCKER_HOST_IP")
+        os.environ["DEEPSWE_DOCKER_HOST_IP"] = "10.0.2.2"
+        try:
+            self.assertEqual(run_deepswe.host_ip(), "10.0.2.2")
+        finally:
+            if old is None:
+                os.environ.pop("DEEPSWE_DOCKER_HOST_IP", None)
+            else:
+                os.environ["DEEPSWE_DOCKER_HOST_IP"] = old
+
+    def test_shared_cli_is_ignored_when_absent(self):
+        env = {"PATH": "/usr/bin"}
+        run_deepswe.use_shared_docker_cli(env)
+        self.assertEqual(env["PATH"], "/usr/bin")
 
 
 class WorkloadTest(unittest.TestCase):

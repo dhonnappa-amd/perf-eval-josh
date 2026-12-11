@@ -94,10 +94,34 @@ def fetch_deepswe(cache: Path) -> Path:
 
 
 def host_ip() -> str:
-    """The address this host routes out of (no packet is sent)."""
+    """The address Pier's containers use to reach vLLM.
+
+    A rootless dockerd sidecar sets ``DEEPSWE_DOCKER_HOST_IP`` to the
+    slirp4netns gateway (10.0.2.2). The pod IP is not routed from that
+    bridge. Unset, this is the address the host itself routes out of, which
+    a Docker daemon on the host can reach.
+    """
+    override = os.environ.get("DEEPSWE_DOCKER_HOST_IP", "").strip()
+    if override:
+        return override
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.connect(("1.1.1.1", 53))
         return s.getsockname()[0]
+
+
+def use_shared_docker_cli(env: dict) -> None:
+    """Use the docker CLI the rootless sidecar copied into the pod.
+
+    The vLLM image has no docker client. The sidecar shares the binary and
+    the compose plugin through ``/opt/docker-cli``. A host docker install is
+    left alone when that directory is absent.
+    """
+    cli = "/opt/docker-cli"
+    binary = os.path.join(cli, "docker")
+    if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+        return
+    env["PATH"] = cli + os.pathsep + env.get("PATH", "")
+    os.environ["PATH"] = env["PATH"]
 
 
 def served_context(base_url: str, model: str) -> int:
@@ -197,6 +221,7 @@ def run(model: str, base_url: str, out_dir: Path, cache: Path, env: dict,
     shutil.rmtree(jobs, ignore_errors=True)
     jobs.mkdir(parents=True)
     try:
+        use_shared_docker_cli(env)
         if not shutil.which("docker"):
             raise SetupError("no docker CLI: Pier runs every task through docker compose")
         check(["docker", "compose", "version"], "docker compose v2")

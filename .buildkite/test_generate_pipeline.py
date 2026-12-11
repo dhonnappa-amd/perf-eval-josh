@@ -336,6 +336,109 @@ def test_step_retry_is_configurable_per_workload():
     assert step["retry"] == {"automatic": {"limit": 3}}
 
 
+def _k8s(step):
+    return step["plugins"][0]["kubernetes"]
+
+
+def test_rootless_docker_is_unset_without_deepswe():
+    """A Kubernetes step with no deepswe job must not grow a Docker daemon."""
+    plugin = g.amd_k8s_plugin("img", 8, {}, "MI355X")
+    assert "sidecars" not in plugin["kubernetes"]
+    with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
+        step = g.make_step(
+            "workloads/test.yaml",
+            {"name": "t", "gpu": "MI355X", "kvv": {"jobs": ["verify_parameters"]}},
+            g.load_profiles(),
+        )
+    assert "sidecars" not in _k8s(step)
+
+
+def test_rootless_docker_applies_only_to_the_deepswe_workload():
+    """kimi_k3_1_pro-mi355x-kvv lists deepswe. Every other workload stays without it."""
+    profiles = g.load_profiles()
+    found = None
+    with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
+        for workload in g.load_workloads():
+            step = g.make_step(workload["path"], workload["data"], profiles)
+            sidecars = (step.get("plugins") or [{}])[0].get("kubernetes", {}).get("sidecars")
+            if workload["data"].get("name") == "kimi_k3_1_pro-mi355x-kvv":
+                found = sidecars
+            else:
+                assert not sidecars, workload["path"]
+    assert found and found[0]["name"] == "rootless-docker"
+    sidecar = found[0]
+    assert sidecar["securityContext"].get("privileged") is not True
+    resources = sidecar.get("resources") or {}
+    for bucket in ("limits", "requests"):
+        granted = resources.get(bucket) or {}
+        assert "amd.com/gpu" not in granted
+        assert "nvidia.com/gpu" not in granted
+    assert sidecar["securityContext"]["runAsUser"] == 1000
+
+
+def test_rootless_docker_leaves_gpus_on_the_job_container():
+    with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
+        step = g.make_step(
+            "workloads/test.yaml",
+            {"name": "t", "gpu": "MI355X", "num_gpus": 8,
+             "kvv": {"jobs": ["verify_parameters", "deepswe"]}},
+            g.load_profiles(),
+        )
+    spec = _k8s(step)["podSpecPatch"]
+    job = spec["containers"][0]
+    assert job["resources"]["limits"]["amd.com/gpu"] == 8
+    names = {e["name"]: e.get("value") for e in job["env"]}
+    assert names["DOCKER_HOST"] == "unix:///run/user/1000/docker.sock"
+    assert names["DEEPSWE_DOCKER_HOST_IP"] == "10.0.2.2"
+    mounts = {m["name"] for m in job["volumeMounts"]}
+    assert {"docker-rootless-sock", "docker-cli"} <= mounts
+    volumes = {v["name"]: v for v in spec["volumes"]}
+    assert {"docker-rootless-sock", "docker-cli"} <= volumes.keys()
+    for name in ("docker-rootless-sock", "docker-cli"):
+        assert "emptyDir" in volumes[name], name
+        assert "hostPath" not in volumes[name], name
+
+
+def test_rootless_docker_rejects_a_jobs_string():
+    """A string would match ``deepswe`` as a substring. That is a bad jobs list."""
+    try:
+        with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
+            g.make_step(
+                "workloads/test.yaml",
+                {"name": "t", "gpu": "MI355X", "kvv": {"jobs": "deepswe"}},
+                g.load_profiles(),
+            )
+    except SystemExit as e:
+        assert "list" in str(e)
+        return
+    raise AssertionError("expected SystemExit")
+
+
+def test_rootless_docker_rejected_off_kubernetes():
+    try:
+        with build_env():
+            g.make_step(
+                "workloads/test.yaml",
+                {"name": "t", "gpu": "H200", "kvv": {"jobs": ["deepswe"]}},
+                g.load_profiles(),
+            )
+    except SystemExit as e:
+        assert "Kubernetes" in str(e)
+        return
+    raise AssertionError("expected SystemExit")
+
+
+def test_rootless_docker_on_a_skipped_step_is_not_attached():
+    with build_env(VLLM_IMAGE_CUDA="myrepo/vllm:pin"):
+        step = g.make_step(
+            "workloads/test.yaml",
+            {"name": "t", "gpu": "MI355X", "kvv": {"jobs": ["deepswe"]}},
+            g.load_profiles(),
+        )
+    assert step["skip"].startswith("no ROCM")
+    assert "plugins" not in step
+
+
 def test_step_retry_can_be_disabled():
     """A workload can disable retry entirely by setting it to None or False."""
     step = g.make_step(
