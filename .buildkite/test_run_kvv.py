@@ -131,11 +131,40 @@ class DeepSWEScoreTest(unittest.TestCase):
 
 
 class DeepsweDockerTest(unittest.TestCase):
-    def test_pinned_downloads_have_sha256_checksums(self):
-        for name in ("DOCKER_SHA256", "COMPOSE_SHA256"):
-            self.assertRegex(getattr(run_deepswe, name), r"^[0-9a-f]{64}$", name)
-        self.assertIn(f"docker-{run_deepswe.DOCKER_VERSION}.tgz", run_deepswe.DOCKER_URL)
-        self.assertIn(run_deepswe.COMPOSE_VERSION, run_deepswe.COMPOSE_URL)
+    def test_docker_cli_comes_from_the_shared_dir(self):
+        """The CLI reads plugins from <DOCKER_CONFIG>/cli-plugins; it has no env var for extra dirs."""
+        import shutil
+        real_which = run_deepswe.shutil.which
+        saved = {k: os.environ.get(k) for k in ("PATH", "DOCKER_CONFIG")}
+        run_deepswe.shutil.which = lambda name: None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(run_deepswe.SetupError):
+                    run_deepswe.use_shared_docker_cli(tmp, {})
+                with self.assertRaises(run_deepswe.SetupError):
+                    run_deepswe.use_shared_docker_cli(None, {})
+                cli = Path(tmp) / run_deepswe.DOCKER_CLI_DIR
+                (cli / "config" / "cli-plugins").mkdir(parents=True)
+                (cli / "docker").write_text("")
+                env = {"PATH": "/usr/bin"}
+                run_deepswe.use_shared_docker_cli(tmp, env)
+                self.assertEqual(env["DOCKER_CONFIG"], str(cli / "config"))
+                self.assertTrue(env["PATH"].startswith(str(cli)))
+                self.assertEqual(os.environ["PATH"], env["PATH"])
+        finally:
+            run_deepswe.shutil.which = real_which
+            for k, v in saved.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+    def test_a_host_docker_is_left_alone(self):
+        real_which = run_deepswe.shutil.which
+        run_deepswe.shutil.which = lambda name: "/usr/bin/docker"
+        try:
+            env = {"PATH": "/usr/bin"}
+            run_deepswe.use_shared_docker_cli(None, env)
+            self.assertEqual(env, {"PATH": "/usr/bin"})
+        finally:
+            run_deepswe.shutil.which = real_which
 
     def test_archive_keeps_only_what_scoring_reads(self):
         with tempfile.TemporaryDirectory() as tmp:

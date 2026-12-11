@@ -24,7 +24,6 @@ names, comma-separated) runs a subset for trials; its result is incomplete.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -32,7 +31,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tarfile
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -50,13 +48,9 @@ KIMI_SHA256 = "17bbd64d3f652b4a2cefe708265829ef184df05af133330744667e809aded31a"
 # 2 CPUs and 8 GB for the agent and again for the verifier.
 N_CONCURRENT = 12
 PREFLIGHT_IMAGE = "ubuntu:24.04"
-# The vLLM image has no Docker client. Static builds, installed only when `docker` is missing.
-DOCKER_VERSION = "27.5.1"
-DOCKER_SHA256 = "4f798b3ee1e0140eab5bf30b0edc4e84f4cdb53255a429dc3bbae9524845d640"
-DOCKER_URL = f"https://download.docker.com/linux/static/stable/x86_64/docker-{DOCKER_VERSION}.tgz"
-COMPOSE_VERSION = "v2.33.0"
-COMPOSE_SHA256 = "6395dbb256db6ea28d5c6695bc9bc33866c07ad1c93792f8d85857f1c21c34ee"
-COMPOSE_URL = f"https://github.com/docker/compose/releases/download/{COMPOSE_VERSION}/docker-compose-linux-x86_64"
+# The vLLM image has no Docker client. The dockerd pod puts its own docker CLI and
+# compose plugin in this directory of the shared volume (rocOps: dockerd/deployment.yaml).
+DOCKER_CLI_DIR = "docker-cli"
 INFRA = ("Docker compose command failed", "429 Too Many Requests")
 DONE = ".perf-eval-complete"
 ADAPTER_DIR = Path(__file__).resolve().parent / "deepswe"
@@ -78,32 +72,20 @@ def check(cmd: list[str], what: str, **kw) -> str:
     return proc.stdout.strip()
 
 
-def download(url: str, sha256: str, dest: Path) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    urllib.request.urlretrieve(url, dest)
-    if hashlib.sha256(dest.read_bytes()).hexdigest() != sha256:
-        dest.unlink()
-        raise SetupError(f"{url} does not match its pinned checksum")
+def use_shared_docker_cli(shared: str | None, env: dict) -> None:
+    """Put the dockerd pod's docker CLI and compose plugin on PATH unless the host has docker.
 
-
-def install_docker_cli(cache: Path, env: dict) -> None:
-    """Put a docker CLI and the compose plugin on PATH unless the host has docker."""
+    The CLI finds plugins in <config dir>/cli-plugins, so DOCKER_CONFIG points at
+    the directory that holds the compose plugin.
+    """
     if shutil.which("docker"):
         return
-    home = cache / f"docker-{DOCKER_VERSION}-compose-{COMPOSE_VERSION}"
-    docker, compose = home / "docker", home / "cli-plugins" / "docker-compose"
-    if not (docker.is_file() and compose.is_file()):
-        tgz = home / "docker.tgz"
-        download(DOCKER_URL, DOCKER_SHA256, tgz)
-        with tarfile.open(tgz) as t:
-            docker.write_bytes(t.extractfile("docker/docker").read())
-        tgz.unlink()
-        download(COMPOSE_URL, COMPOSE_SHA256, compose)
-        docker.chmod(0o755)
-        compose.chmod(0o755)
-    env["PATH"] = f"{home}{os.pathsep}{env.get('PATH', os.environ['PATH'])}"
-    env["DOCKER_CLI_PLUGIN_EXTRA_DIRS"] = str(home / "cli-plugins")
-    os.environ["PATH"], os.environ["DOCKER_CLI_PLUGIN_EXTRA_DIRS"] = env["PATH"], env["DOCKER_CLI_PLUGIN_EXTRA_DIRS"]
+    cli = Path(shared or "") / DOCKER_CLI_DIR
+    if not shared or not (cli / "docker").is_file():
+        raise SetupError(f"no docker CLI on PATH or in {cli}, where the dockerd pod installs one")
+    env["PATH"] = f"{cli}{os.pathsep}{env.get('PATH', os.environ['PATH'])}"
+    env["DOCKER_CONFIG"] = str(cli / "config")
+    os.environ["PATH"], os.environ["DOCKER_CONFIG"] = env["PATH"], env["DOCKER_CONFIG"]
 
 
 def install_pier(cache: Path, env: dict) -> Path:
@@ -257,7 +239,7 @@ def run(model: str, base_url: str, out_dir: Path, cache: Path, env: dict,
 def run_trials(model, base_url, out_dir, cache, env, run_job, jobs, subset):
     try:
         cache.mkdir(parents=True, exist_ok=True)
-        install_docker_cli(cache, env)
+        use_shared_docker_cli(os.environ.get("DEEPSWE_SHARED_DIR"), env)
         check(["docker", "compose", "version"], "docker compose v2")
         pier = install_pier(cache, env)
         tasks_dir = fetch_deepswe(cache)
