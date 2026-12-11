@@ -369,6 +369,20 @@ def test_step_retry_is_configurable_per_workload():
     assert step["retry"] == {"automatic": {"limit": 3}}
 
 
+def test_bootstrap_uploads_only_the_deadline_workload_from_amd_cpu():
+    """The generate step runs on amd-cpu and uploads just the workload that
+    sets job_active_deadline_seconds, not every nightly one."""
+    with open(os.path.join(HERE, "pipeline.yaml"), encoding="utf-8") as f:
+        pipeline = g.yaml.safe_load(f)
+    step = pipeline["steps"][0]
+    assert step["agents"]["queue"] == "amd-cpu"
+    pinned = step["env"]["WORKLOADS"]
+    assert pinned == "workloads/kimi_k3_1_pro_mi355x.yaml"
+    # glob returns backslashes on Windows; the pin is written with slashes.
+    workloads = {w["path"].replace("\\", "/"): w["data"] for w in g.load_workloads()}
+    assert workloads[pinned].get("job_active_deadline_seconds"), pinned
+
+
 def test_job_active_deadline_is_unset_by_default():
     """The kubernetes plugin must not raise the controller deadline unless the
     workload asks. amd_k8s_plugin itself never sets it."""
