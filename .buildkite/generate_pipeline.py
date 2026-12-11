@@ -16,6 +16,8 @@ Override env vars are propagated to each step:
                on has its workloads emitted as skipped steps.
   VLLM_COMMIT  commit SHA → vllm/vllm-openai:nightly-<sha> (Docker Hub)
   BENCH_ONLY   when truthy, run vllm bench configs and skip lm_eval tasks
+  KVV_JOBS     space- or comma-separated subset of a workload's kvv.jobs.
+               Each name must already be in the recipe. Unset runs the full list.
   NSYS_PROFILE truthy/falsy forces nsys tracing on/off for NVIDIA workloads
                (default: the GPU profile's `nsys`); NSYS_MAX_ITERATIONS and
                NSYS_DELAY_ITERATIONS tune the traced window
@@ -296,6 +298,32 @@ ROOTLESS_GATEWAY = "10.0.2.2"
 DEEPSWE_JOB = "deepswe"
 
 
+def kvv_jobs_override(data, path):
+    """Jobs to run instead of the workload's full ``kvv.jobs`` list.
+
+    ``KVV_JOBS`` is a space- or comma-separated subset. Each name has to be in
+    the workload. Unset means run the list as written. A name that is not in
+    the list fails the upload rather than being skipped or replaced.
+    """
+    raw = (os.environ.get("KVV_JOBS") or "").strip()
+    if not raw:
+        return None
+    requested = [job for job in raw.replace(",", " ").split() if job]
+    if not requested:
+        return None
+    kvv = data.get("kvv")
+    if not isinstance(kvv, dict) or not isinstance(kvv.get("jobs"), list):
+        sys.exit(f"{path}: KVV_JOBS is set but this workload has no kvv.jobs list")
+    jobs = kvv["jobs"]
+    unknown = [job for job in requested if job not in jobs]
+    if unknown:
+        sys.exit(
+            f"{path}: KVV_JOBS {unknown} not in this workload's kvv.jobs"
+            f" ({', '.join(str(job) for job in jobs)})"
+        )
+    return " ".join(requested)
+
+
 def runs_deepswe(data, path):
     """True only when this workload's KVV jobs include exactly ``deepswe``."""
     kvv = data.get("kvv")
@@ -465,6 +493,9 @@ def make_step(path, data, profiles):
     }
     if bench_only and "BENCH_ONLY" not in step_env:
         step_env["BENCH_ONLY"] = "1"
+    jobs_override = kvv_jobs_override(data, path)
+    if jobs_override:
+        step_env["KVV_JOBS"] = jobs_override
     if step_env:
         step["env"] = step_env
     return step

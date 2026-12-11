@@ -135,7 +135,27 @@ done <<< "$WORKLOAD_BFCL_TSV"
 # Kimi Vendor Verifier: every job runs and is ingested; the step fails at the
 # end if any job did.
 kvv_failed=()
-for job in $WORKLOAD_KVV_JOBS; do
+kvv_jobs=$WORKLOAD_KVV_JOBS
+if [[ -n "${KVV_JOBS:-}" ]]; then
+  # A subset of this workload's jobs. Each name must already be in the recipe,
+  # so a trial cannot invent a job the parser never checked.
+  kvv_jobs=""
+  for job in $KVV_JOBS; do
+    ok=0
+    for allowed in $WORKLOAD_KVV_JOBS; do
+      if [[ "$job" == "$allowed" ]]; then
+        ok=1
+        break
+      fi
+    done
+    if [[ $ok -eq 0 ]]; then
+      echo "KVV_JOBS entry ${job} is not in this workload (${WORKLOAD_KVV_JOBS})" >&2
+      exit 1
+    fi
+    kvv_jobs+="${job} "
+  done
+fi
+for job in $kvv_jobs; do
   echo "--- :white_check_mark: kvv ${job}"
   dir="${RESULTS_DIR}/kvv-${job//:/-}" task="kvv_${job//[-:]/_}"
   python3 "$DIR/run_kvv.py" "$WORKLOAD_MODEL" "$BASE_URL" "$job" \

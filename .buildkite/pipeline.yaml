@@ -1,7 +1,12 @@
 steps:
   - label: ":pipeline: generate steps"
     agents:
-      queue: small_cpu_queue_premerge
+      queue: amd-cpu
+    env:
+      # Docker-sidecar trial. Upload only the DeepSWE job; the GPU step still
+      # lands on the MI355 queue from the workload profile.
+      WORKLOADS: workloads/kimi_k3_1_pro_mi355x_kvv.yaml
+      KVV_JOBS: deepswe
     commands:
       - python3 -m ensurepip --upgrade --default-pip 2>/dev/null || true
       - python3 -m pip install --user pyyaml

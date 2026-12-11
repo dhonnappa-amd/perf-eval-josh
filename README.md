@@ -187,7 +187,8 @@ The pipeline is [**`vllm/perf-eval`**](https://buildkite.com/vllm/perf-eval). Wi
   CUDA: myrepo/vllm:v0.12.0rc2 (12 workloads)
   ROCM: skipped, set VLLM_IMAGE_ROCM (8 workloads)
   ```
-- `WORKLOADS` — comma- or newline-separated list of workload paths or stems. Runs exactly those instead of the default `nightly: true` set.
+- `WORKLOADS` — comma- or newline-separated list of workload paths or stems. Runs exactly those instead of the default `nightly: true` set. This branch's generate step pins `WORKLOADS` to `workloads/kimi_k3_1_pro_mi355x_kvv.yaml` and `KVV_JOBS=deepswe`, and runs on the `amd-cpu` queue, so a build uploads only the DeepSWE Docker sidecar trial. The GPU step still uses the MI355 queue from the workload profile.
+- `KVV_JOBS` — space- or comma-separated subset of a workload's `kvv.jobs`. Each name must already be in the recipe. Unset runs the full list.
 - `NSYS_PROFILE` — `0` to skip Nsight Systems tracing for this build, `1` to force it on for every NVIDIA workload. Unset follows the GPU profile's `nsys:` (see [Nsight Systems traces](#nsight-systems-traces)). `NSYS_MAX_ITERATIONS` (default `100`, `0` = until the run ends) and `NSYS_DELAY_ITERATIONS` (default `0`) set which engine iterations get recorded.
 - `NIGHTLY` — set to `1` to tag every ingested row with `nightly: true`. The dashboard's `/nightly` view filters on this to pair adjacent nightly builds; only the scheduled nightly cron should set it.
 

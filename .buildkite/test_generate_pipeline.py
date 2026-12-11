@@ -439,6 +439,48 @@ def test_rootless_docker_on_a_skipped_step_is_not_attached():
     assert "plugins" not in step
 
 
+def test_bootstrap_runs_only_the_deepswe_docker_trial_on_amd_cpu():
+    """The generate step must not land on the upstream CPU queue or upload nightlies."""
+    with open(os.path.join(HERE, "pipeline.yaml"), encoding="utf-8") as f:
+        pipeline = g.yaml.safe_load(f)
+    step = pipeline["steps"][0]
+    assert step["agents"]["queue"] == "amd-cpu"
+    assert step["env"]["WORKLOADS"] == "workloads/kimi_k3_1_pro_mi355x_kvv.yaml"
+    assert step["env"]["KVV_JOBS"] == "deepswe"
+
+
+def test_kvv_jobs_override_is_limited_to_jobs_in_the_workload():
+    os.environ["KVV_JOBS"] = "deepswe"
+    try:
+        with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
+            step = g.make_step(
+                "workloads/test.yaml",
+                {"name": "t", "gpu": "MI355X", "kvv": {"jobs": ["verify_parameters", "deepswe"]}},
+                g.load_profiles(),
+            )
+    finally:
+        os.environ.pop("KVV_JOBS", None)
+    assert step["env"]["KVV_JOBS"] == "deepswe"
+    assert step["plugins"][0]["kubernetes"]["sidecars"][0]["name"] == "rootless-docker"
+
+
+def test_kvv_jobs_override_rejects_a_job_the_workload_does_not_list():
+    os.environ["KVV_JOBS"] = "deepswe"
+    try:
+        with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
+            g.make_step(
+                "workloads/test.yaml",
+                {"name": "t", "gpu": "MI355X", "kvv": {"jobs": ["verify_parameters"]}},
+                g.load_profiles(),
+            )
+    except SystemExit as e:
+        assert "not in" in str(e)
+        return
+    finally:
+        os.environ.pop("KVV_JOBS", None)
+    raise AssertionError("expected SystemExit")
+
+
 def test_step_retry_can_be_disabled():
     """A workload can disable retry entirely by setting it to None or False."""
     step = g.make_step(
