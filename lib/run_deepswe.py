@@ -12,8 +12,11 @@ and an egress proxy), so the job needs a Docker daemon with compose v2, and:
   with DeepSWE there.
 - the server addressed by IP: compose networks resolve the host's own name
   through the host's resolver, which on Ubuntu maps it to 127.0.1.1.
-- the daemon seeing <out_dir> at the same path: Pier bind-mounts each trial's
-  verifier directory into its containers.
+- the daemon seeing the trial directory at the same path: Pier bind-mounts
+  each trial's verifier directory into its containers. With a remote daemon
+  ($DOCKER_HOST) the trials run in a directory under $DEEPSWE_SHARED_DIR, a
+  volume the daemon mounts at the same path; only what scoring reads is copied
+  to out_dir. Without $DEEPSWE_SHARED_DIR they run in out_dir/pier.
 
 A preflight checks all three before any task starts. DEEPSWE_TASKS (task
 names, comma-separated) runs a subset for trials; its result is incomplete.
@@ -21,6 +24,7 @@ names, comma-separated) runs a subset for trials; its result is incomplete.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -28,6 +32,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -45,6 +50,13 @@ KIMI_SHA256 = "17bbd64d3f652b4a2cefe708265829ef184df05af133330744667e809aded31a"
 # 2 CPUs and 8 GB for the agent and again for the verifier.
 N_CONCURRENT = 12
 PREFLIGHT_IMAGE = "ubuntu:24.04"
+# The vLLM image has no Docker client. Static builds, installed only when `docker` is missing.
+DOCKER_VERSION = "27.5.1"
+DOCKER_SHA256 = "4f798b3ee1e0140eab5bf30b0edc4e84f4cdb53255a429dc3bbae9524845d640"
+DOCKER_URL = f"https://download.docker.com/linux/static/stable/x86_64/docker-{DOCKER_VERSION}.tgz"
+COMPOSE_VERSION = "v2.33.0"
+COMPOSE_SHA256 = "6395dbb256db6ea28d5c6695bc9bc33866c07ad1c93792f8d85857f1c21c34ee"
+COMPOSE_URL = f"https://github.com/docker/compose/releases/download/{COMPOSE_VERSION}/docker-compose-linux-x86_64"
 INFRA = ("Docker compose command failed", "429 Too Many Requests")
 DONE = ".perf-eval-complete"
 ADAPTER_DIR = Path(__file__).resolve().parent / "deepswe"
@@ -64,6 +76,34 @@ def check(cmd: list[str], what: str, **kw) -> str:
         # stdout last: the preflight container reports what failed there.
         raise SetupError(f"{what}: {(proc.stderr + proc.stdout).strip()[-500:]}")
     return proc.stdout.strip()
+
+
+def download(url: str, sha256: str, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    urllib.request.urlretrieve(url, dest)
+    if hashlib.sha256(dest.read_bytes()).hexdigest() != sha256:
+        dest.unlink()
+        raise SetupError(f"{url} does not match its pinned checksum")
+
+
+def install_docker_cli(cache: Path, env: dict) -> None:
+    """Put a docker CLI and the compose plugin on PATH unless the host has docker."""
+    if shutil.which("docker"):
+        return
+    home = cache / f"docker-{DOCKER_VERSION}-compose-{COMPOSE_VERSION}"
+    docker, compose = home / "docker", home / "cli-plugins" / "docker-compose"
+    if not (docker.is_file() and compose.is_file()):
+        tgz = home / "docker.tgz"
+        download(DOCKER_URL, DOCKER_SHA256, tgz)
+        with tarfile.open(tgz) as t:
+            docker.write_bytes(t.extractfile("docker/docker").read())
+        tgz.unlink()
+        download(COMPOSE_URL, COMPOSE_SHA256, compose)
+        docker.chmod(0o755)
+        compose.chmod(0o755)
+    env["PATH"] = f"{home}{os.pathsep}{env.get('PATH', os.environ['PATH'])}"
+    env["DOCKER_CLI_PLUGIN_EXTRA_DIRS"] = str(home / "cli-plugins")
+    os.environ["PATH"], os.environ["DOCKER_CLI_PLUGIN_EXTRA_DIRS"] = env["PATH"], env["DOCKER_CLI_PLUGIN_EXTRA_DIRS"]
 
 
 def install_pier(cache: Path, env: dict) -> Path:
@@ -94,34 +134,19 @@ def fetch_deepswe(cache: Path) -> Path:
 
 
 def host_ip() -> str:
-    """The address Pier's containers use to reach vLLM.
-
-    A rootless dockerd sidecar sets ``DEEPSWE_DOCKER_HOST_IP`` to the
-    slirp4netns gateway (10.0.2.2). The pod IP is not routed from that
-    bridge. Unset, this is the address the host itself routes out of, which
-    a Docker daemon on the host can reach.
-    """
-    override = os.environ.get("DEEPSWE_DOCKER_HOST_IP", "").strip()
-    if override:
-        return override
+    """The address this host routes out of (no packet is sent)."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.connect(("1.1.1.1", 53))
         return s.getsockname()[0]
 
 
-def use_shared_docker_cli(env: dict) -> None:
-    """Use the docker CLI the rootless sidecar copied into the pod.
-
-    The vLLM image has no docker client. The sidecar shares the binary and
-    the compose plugin through ``/opt/docker-cli``. A host docker install is
-    left alone when that directory is absent.
-    """
-    cli = "/opt/docker-cli"
-    binary = os.path.join(cli, "docker")
-    if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
-        return
-    env["PATH"] = cli + os.pathsep + env.get("PATH", "")
-    os.environ["PATH"] = env["PATH"]
+def archive_results(job_dir: Path, dest: Path) -> None:
+    """Keep what scoring reads, and nothing bulky, when trials ran outside out_dir."""
+    for pattern in ("*/result.json", "**/agent/kimi-summary.json"):
+        for src in job_dir.glob(pattern):
+            target = dest / src.relative_to(job_dir)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target)
 
 
 def served_context(base_url: str, model: str) -> int:
@@ -217,15 +242,23 @@ def run(model: str, base_url: str, out_dir: Path, cache: Path, env: dict,
     """Set up, preflight, run every task with Pier, score. Returns
     (exit code, output lines, result, problems)."""
     subset = [t.strip() for t in os.environ.get("DEEPSWE_TASKS", "").split(",") if t.strip()]
-    jobs = out_dir / "pier"
+    shared = os.environ.get("DEEPSWE_SHARED_DIR")
+    jobs = (Path(shared) / f"deepswe-{os.environ.get('BUILDKITE_JOB_ID') or os.getpid()}"
+            if shared else out_dir / "pier")
     shutil.rmtree(jobs, ignore_errors=True)
     jobs.mkdir(parents=True)
     try:
-        use_shared_docker_cli(env)
-        if not shutil.which("docker"):
-            raise SetupError("no docker CLI: Pier runs every task through docker compose")
-        check(["docker", "compose", "version"], "docker compose v2")
+        return run_trials(model, base_url, out_dir, cache, env, run_job, jobs, subset)
+    finally:
+        if shared:
+            shutil.rmtree(jobs, ignore_errors=True)
+
+
+def run_trials(model, base_url, out_dir, cache, env, run_job, jobs, subset):
+    try:
         cache.mkdir(parents=True, exist_ok=True)
+        install_docker_cli(cache, env)
+        check(["docker", "compose", "version"], "docker compose v2")
         pier = install_pier(cache, env)
         tasks_dir = fetch_deepswe(cache)
         missing = [t for t in subset if not (tasks_dir / t / "task.toml").is_file()]
@@ -250,6 +283,8 @@ def run(model: str, base_url: str, out_dir: Path, cache: Path, env: dict,
            "--n-concurrent", str(N_CONCURRENT), "-o", str(jobs), "--job-name", "deepswe"]
     rc, lines = run_job(cmd, out_dir, {**env, "PYTHONPATH": str(ADAPTER_DIR)}, out_dir / "pier.log")
     result, problems = score(jobs / "deepswe", len(subset) or DEEPSWE_TASKS)
+    if jobs != out_dir / "pier":
+        archive_results(jobs / "deepswe", out_dir / "pier" / "deepswe")
     if subset:
         problems.insert(0, f"DEEPSWE_TASKS ran {len(subset)} of {DEEPSWE_TASKS} tasks")
     result.update(pier=PIER_VERSION, deepswe=DEEPSWE_SHA, kimi_code=KIMI_VERSION, n_concurrent=N_CONCURRENT)

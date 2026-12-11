@@ -130,22 +130,42 @@ class DeepSWEScoreTest(unittest.TestCase):
         self.assertEqual(problems, ["0/113 tasks ran"])
 
 
-class DockerHostTest(unittest.TestCase):
-    def test_rootless_gateway_overrides_host_ip(self):
-        old = os.environ.get("DEEPSWE_DOCKER_HOST_IP")
-        os.environ["DEEPSWE_DOCKER_HOST_IP"] = "10.0.2.2"
-        try:
-            self.assertEqual(run_deepswe.host_ip(), "10.0.2.2")
-        finally:
-            if old is None:
-                os.environ.pop("DEEPSWE_DOCKER_HOST_IP", None)
-            else:
-                os.environ["DEEPSWE_DOCKER_HOST_IP"] = old
+class DeepsweDockerTest(unittest.TestCase):
+    def test_pinned_downloads_have_sha256_checksums(self):
+        for name in ("DOCKER_SHA256", "COMPOSE_SHA256"):
+            self.assertRegex(getattr(run_deepswe, name), r"^[0-9a-f]{64}$", name)
+        self.assertIn(f"docker-{run_deepswe.DOCKER_VERSION}.tgz", run_deepswe.DOCKER_URL)
+        self.assertIn(run_deepswe.COMPOSE_VERSION, run_deepswe.COMPOSE_URL)
 
-    def test_shared_cli_is_ignored_when_absent(self):
-        env = {"PATH": "/usr/bin"}
-        run_deepswe.use_shared_docker_cli(env)
-        self.assertEqual(env["PATH"], "/usr/bin")
+    def test_archive_keeps_only_what_scoring_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dest = Path(tmp) / "jobs" / "deepswe", Path(tmp) / "out"
+            (src / "t1" / "agent").mkdir(parents=True)
+            (src / "t1" / "result.json").write_text("{}")
+            (src / "t1" / "agent" / "kimi-summary.json").write_text("{}")
+            (src / "t1" / "agent" / "trajectory.jsonl").write_text("big")
+            (src / "t1" / "verifier").mkdir()
+            (src / "t1" / "verifier" / "test-stdout.txt").write_text("big")
+            run_deepswe.archive_results(src, dest)
+            kept = sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
+            self.assertEqual(kept, ["t1/agent/kimi-summary.json", "t1/result.json"])
+            # What was archived scores the same as the original.
+            self.assertEqual(run_deepswe.score(dest, 1)[0]["tasks_run"], 1)
+
+    def test_shared_dir_is_per_job_and_removed_afterwards(self):
+        seen = []
+        original = run_deepswe.run_trials
+        run_deepswe.run_trials = lambda *a: seen.append(a[-2]) or (0, [], {}, [])
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                os.environ["DEEPSWE_SHARED_DIR"], os.environ["BUILDKITE_JOB_ID"] = tmp, "job-1"
+                run_deepswe.run("m", "http://x:443", Path(tmp) / "out", Path(tmp) / "cache", {}, None)
+                self.assertEqual(seen, [Path(tmp) / "deepswe-job-1"])
+                self.assertFalse(seen[0].exists())
+        finally:
+            run_deepswe.run_trials = original
+            os.environ.pop("DEEPSWE_SHARED_DIR", None)
+            os.environ.pop("BUILDKITE_JOB_ID", None)
 
 
 class WorkloadTest(unittest.TestCase):

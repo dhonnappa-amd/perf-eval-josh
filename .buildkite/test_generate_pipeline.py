@@ -340,98 +340,82 @@ def _k8s(step):
     return step["plugins"][0]["kubernetes"]
 
 
-def test_rootless_docker_is_unset_without_deepswe():
-    """A Kubernetes step with no deepswe job must not grow a Docker daemon."""
-    plugin = g.amd_k8s_plugin("img", 8, {}, "MI355X")
-    assert "sidecars" not in plugin["kubernetes"]
-    with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
-        step = g.make_step(
-            "workloads/test.yaml",
-            {"name": "t", "gpu": "MI355X", "kvv": {"jobs": ["verify_parameters"]}},
-            g.load_profiles(),
-        )
-    assert "sidecars" not in _k8s(step)
+ROCM_IMAGE = "vllm/vllm-openai-rocm:nightly"
 
 
-def test_rootless_docker_applies_only_to_the_deepswe_workload():
+def _mi355_step(workload, profiles=None):
+    with build_env(VLLM_IMAGE_ROCM=ROCM_IMAGE):
+        return g.make_step("workloads/test.yaml", workload, profiles or g.load_profiles())
+
+
+def _job_env(step):
+    return {e["name"]: e for e in _k8s(step)["podSpecPatch"]["containers"][0]["env"]}
+
+
+DEEPSWE_WORKLOAD = {"name": "t", "gpu": "MI355X", "num_gpus": 8,
+                    "kvv": {"jobs": ["verify_parameters", "deepswe"]}}
+
+
+def test_deepswe_step_points_at_the_shared_docker_daemon():
+    env = _job_env(_mi355_step(DEEPSWE_WORKLOAD))
+    profile = g.load_profiles()["MI355X"]
+    assert env["DOCKER_HOST"]["value"] == profile["docker_host"]
+    assert env["DOCKER_HOST"]["value"].startswith("tcp://")
+    assert env["DEEPSWE_SHARED_DIR"]["value"] == profile["docker_shared_dir"]
+
+
+def test_deepswe_step_adds_no_sidecar_privilege_or_user_namespace():
+    """The daemon is a separate pod; the GPU pod stays as it is for every workload."""
+    plain = _k8s(_mi355_step({"name": "t", "gpu": "MI355X", "num_gpus": 8}))
+    k8s = _k8s(_mi355_step(DEEPSWE_WORKLOAD))
+    assert "sidecars" not in k8s
+    spec = k8s["podSpecPatch"]
+    assert "hostUsers" not in spec
+    assert spec["containers"][0]["resources"]["limits"]["amd.com/gpu"] == 8
+    assert spec["volumes"] == plain["podSpecPatch"]["volumes"]
+    assert spec["containers"][0]["volumeMounts"] == plain["podSpecPatch"]["containers"][0]["volumeMounts"]
+    for c in spec["containers"]:
+        context = c.get("securityContext", {})
+        assert not context.get("privileged")
+        assert "procMount" not in context
+
+
+def test_only_the_deepswe_workload_gets_docker_settings():
     """kimi_k3_1_pro-mi355x-kvv lists deepswe. Every other workload stays without it."""
     profiles = g.load_profiles()
-    found = None
-    with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
+    found = False
+    with build_env(VLLM_IMAGE_ROCM=ROCM_IMAGE):
         for workload in g.load_workloads():
             step = g.make_step(workload["path"], workload["data"], profiles)
-            sidecars = (step.get("plugins") or [{}])[0].get("kubernetes", {}).get("sidecars")
+            plugins = step.get("plugins") or [{}]
+            containers = plugins[0].get("kubernetes", {}).get("podSpecPatch", {}).get("containers", [])
+            names = {e["name"] for c in containers for e in c.get("env", [])}
             if workload["data"].get("name") == "kimi_k3_1_pro-mi355x-kvv":
-                found = sidecars
+                found = "DOCKER_HOST" in names
+                assert found
             else:
-                assert not sidecars, workload["path"]
-    assert found and found[0]["name"] == "rootless-docker"
-    sidecar = found[0]
-    assert sidecar["securityContext"].get("privileged") is not True
-    resources = sidecar.get("resources") or {}
-    for bucket in ("limits", "requests"):
-        granted = resources.get(bucket) or {}
-        assert "amd.com/gpu" not in granted
-        assert "nvidia.com/gpu" not in granted
-    assert sidecar["securityContext"]["runAsUser"] == 1000
+                assert not names & {"DOCKER_HOST", "DEEPSWE_SHARED_DIR"}, workload["path"]
+    assert found
 
 
-def test_unmasked_procmount_always_comes_with_a_user_namespace():
-    """Kubernetes rejects procMount: Unmasked unless hostUsers is false."""
-    with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
-        step = g.make_step(
-            "workloads/test.yaml",
-            {"name": "t", "gpu": "MI355X", "kvv": {"jobs": ["deepswe"]}},
-            g.load_profiles(),
-        )
-        plain = g.make_step(
-            "workloads/test.yaml", {"name": "t", "gpu": "MI355X"}, g.load_profiles()
-        )
-    k8s = _k8s(step)
-    assert k8s["sidecars"][0]["securityContext"]["procMount"] == "Unmasked"
-    assert k8s["podSpecPatch"]["hostUsers"] is False
-    assert "hostUsers" not in _k8s(plain)["podSpecPatch"], "other steps keep the host user namespace"
+def test_a_kvv_workload_without_deepswe_gets_no_docker_settings():
+    step = _mi355_step({"name": "t", "gpu": "MI355X", "kvv": {"jobs": ["verify_parameters"]}})
+    assert "DOCKER_HOST" not in _job_env(step)
 
 
-def test_rootless_docker_leaves_gpus_on_the_job_container():
-    with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
-        step = g.make_step(
-            "workloads/test.yaml",
-            {"name": "t", "gpu": "MI355X", "num_gpus": 8,
-             "kvv": {"jobs": ["verify_parameters", "deepswe"]}},
-            g.load_profiles(),
-        )
-    spec = _k8s(step)["podSpecPatch"]
-    job = spec["containers"][0]
-    assert job["resources"]["limits"]["amd.com/gpu"] == 8
-    names = {e["name"]: e.get("value") for e in job["env"]}
-    assert names["DOCKER_HOST"] == "unix:///run/user/1000/docker.sock"
-    assert names["DEEPSWE_DOCKER_HOST_IP"] == "10.0.2.2"
-    mounts = {m["name"] for m in job["volumeMounts"]}
-    assert {"docker-rootless-sock", "docker-cli"} <= mounts
-    volumes = {v["name"]: v for v in spec["volumes"]}
-    assert {"docker-rootless-sock", "docker-cli"} <= volumes.keys()
-    for name in ("docker-rootless-sock", "docker-cli"):
-        assert "emptyDir" in volumes[name], name
-        assert "hostPath" not in volumes[name], name
+def test_deepswe_needs_a_docker_host_and_shared_dir_on_the_profile():
+    for key in ("docker_host", "docker_shared_dir"):
+        profiles = g.load_profiles()
+        del profiles["MI355X"][key]
+        try:
+            _mi355_step(DEEPSWE_WORKLOAD, profiles)
+        except SystemExit as e:
+            assert key in str(e)
+            continue
+        raise AssertionError(f"expected SystemExit without {key}")
 
 
-def test_rootless_docker_rejects_a_jobs_string():
-    """A string would match ``deepswe`` as a substring. That is a bad jobs list."""
-    try:
-        with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
-            g.make_step(
-                "workloads/test.yaml",
-                {"name": "t", "gpu": "MI355X", "kvv": {"jobs": "deepswe"}},
-                g.load_profiles(),
-            )
-    except SystemExit as e:
-        assert "list" in str(e)
-        return
-    raise AssertionError("expected SystemExit")
-
-
-def test_rootless_docker_rejected_off_kubernetes():
+def test_deepswe_is_rejected_on_a_profile_with_no_daemon():
     try:
         with build_env():
             g.make_step(
@@ -440,12 +424,12 @@ def test_rootless_docker_rejected_off_kubernetes():
                 g.load_profiles(),
             )
     except SystemExit as e:
-        assert "Kubernetes" in str(e)
+        assert "docker_host" in str(e)
         return
     raise AssertionError("expected SystemExit")
 
 
-def test_rootless_docker_on_a_skipped_step_is_not_attached():
+def test_docker_settings_on_a_skipped_step_are_not_attached():
     with build_env(VLLM_IMAGE_CUDA="myrepo/vllm:pin"):
         step = g.make_step(
             "workloads/test.yaml",
@@ -478,7 +462,17 @@ def test_kvv_jobs_override_is_limited_to_jobs_in_the_workload():
     finally:
         os.environ.pop("KVV_JOBS", None)
     assert step["env"]["KVV_JOBS"] == "deepswe"
-    assert step["plugins"][0]["kubernetes"]["sidecars"][0]["name"] == "rootless-docker"
+    assert "DOCKER_HOST" in _job_env(step)
+
+
+def test_kvv_jobs_subset_without_deepswe_needs_no_docker():
+    os.environ["KVV_JOBS"] = "verify_parameters"
+    try:
+        step = _mi355_step(DEEPSWE_WORKLOAD)
+    finally:
+        os.environ.pop("KVV_JOBS", None)
+    assert step["env"]["KVV_JOBS"] == "verify_parameters"
+    assert "DOCKER_HOST" not in _job_env(step)
 
 
 def test_kvv_jobs_override_ignores_a_workload_with_no_kvv_block():
@@ -492,7 +486,7 @@ def test_kvv_jobs_override_ignores_a_workload_with_no_kvv_block():
     finally:
         os.environ.pop("KVV_JOBS", None)
     assert step.get("env", {}).get("KVV_JOBS") is None
-    assert "sidecars" not in step["plugins"][0]["kubernetes"]
+    assert "DOCKER_HOST" not in _job_env(step)
 
 
 def test_kvv_jobs_override_rejects_a_job_the_workload_does_not_list():

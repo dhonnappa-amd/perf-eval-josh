@@ -286,15 +286,6 @@ K8S_PLUGINS = {
     "amd": amd_k8s_plugin,
 }
 
-# Rootless dockerd, not privileged DinD. The image runs as uid 1000 and ships
-# compose v2. It is attached as an agent-stack-k8s sidecar, so it shares the
-# pod network and the /workspace mount with the job container.
-ROOTLESS_DOCKER_IMAGE = "docker:27-dind-rootless"
-ROOTLESS_RUNTIME_DIR = "/run/user/1000"
-ROOTLESS_CLI_DIR = "/opt/docker-cli"
-# slirp4netns default gateway. Containers Pier starts on its bridge reach the
-# pod network here; the pod IP itself is not routed from that bridge.
-ROOTLESS_GATEWAY = "10.0.2.2"
 DEEPSWE_JOB = "deepswe"
 
 
@@ -330,95 +321,41 @@ def kvv_jobs_override(data, path):
 
 
 def runs_deepswe(data, path):
-    """True only when this workload's KVV jobs include exactly ``deepswe``."""
+    """True when this build runs the workload's ``deepswe`` KVV job.
+
+    Honors a KVV_JOBS subset: a build pinned to other jobs needs no Docker.
+    """
     kvv = data.get("kvv")
-    if not kvv:
-        return False
     if not isinstance(kvv, dict):
-        sys.exit(f"{path}: kvv must be a mapping")
-    if "jobs" not in kvv:
         return False
-    jobs = kvv["jobs"]
-    if not isinstance(jobs, list):
-        sys.exit(f"{path}: kvv.jobs must be a list of job names")
-    return any(job == DEEPSWE_JOB for job in jobs)
+    jobs = kvv_jobs_override(data, path)
+    jobs = jobs.split() if jobs else kvv.get("jobs")
+    return isinstance(jobs, list) and DEEPSWE_JOB in jobs
 
 
-def rootless_docker_sidecar():
-    """Dockerd for Pier. No privileged mode and no GPU device.
+def add_deepswe_docker(step, data, path, profile, gpu):
+    """Point a DeepSWE step at the shared Docker daemon.
 
-    vLLM keeps ``amd.com/gpu`` on container-0. This sidecar only runs the
-    task, verifier and egress containers, which talk to vLLM over HTTP.
+    DeepSWE runs every task as a compose project, so it needs a Docker daemon;
+    job pods have none. The GPU profile names a shared one (``docker_host``,
+    rocOps: manifests/buildkite-vllm/dockerd) and the volume it shares with the
+    job pod (``docker_shared_dir``): Pier bind-mounts trial directories, and the
+    daemon resolves those paths in its own filesystem.
     """
-    start = (
-        "set -eu; "
-        f"mkdir -p {ROOTLESS_CLI_DIR}/cli-plugins; "
-        f"cp -a /usr/local/bin/docker {ROOTLESS_CLI_DIR}/docker; "
-        "plugin=$(find /usr -path '*/cli-plugins/docker-compose' -print -quit); "
-        "test -n \"$plugin\"; "
-        f"cp -a \"$plugin\" {ROOTLESS_CLI_DIR}/cli-plugins/docker-compose; "
-        "exec dockerd-entrypoint.sh"
-    )
-    return {
-        "name": "rootless-docker",
-        "image": ROOTLESS_DOCKER_IMAGE,
-        "command": ["sh", "-c", start],
-        "securityContext": {
-            "runAsUser": 1000,
-            "runAsGroup": 1000,
-            "procMount": "Unmasked",
-            "seccompProfile": {"type": "Unconfined"},
-        },
-        "env": [
-            {"name": "DOCKER_TLS_CERTDIR", "value": ""},
-        ],
-        "volumeMounts": [
-            {"name": "docker-rootless-sock", "mountPath": ROOTLESS_RUNTIME_DIR},
-            {"name": "docker-cli", "mountPath": ROOTLESS_CLI_DIR},
-        ],
-    }
-
-
-def apply_rootless_docker(step, data, path):
-    """Give a DeepSWE step its own rootless dockerd.
-
-    The MI355 agent stack does not run DinD: a privileged daemon on the pod
-    spec would see every GPU on the node, and it would apply to every job on
-    the queue. This sidecar is added only when the workload runs ``deepswe``.
-    """
-    if not runs_deepswe(data, path):
+    if not runs_deepswe(data, path) or step.get("skip"):
         return
+    docker_host, shared_dir = profile.get("docker_host"), profile.get("docker_shared_dir")
+    if not (docker_host and shared_dir):
+        sys.exit(f"{path}: kvv job deepswe needs docker_host and docker_shared_dir on the {gpu} profile")
     plugins = step.get("plugins") or []
-    if not plugins:
-        if step.get("skip"):
-            return
-        sys.exit(f"{path}: deepswe's Docker sidecar applies only to Kubernetes steps")
-    plugin = plugins[0]["kubernetes"]
-    patch = plugin.get("podSpecPatch") or plugin.get("podSpec")
-    if not patch:
-        sys.exit(f"{path}: deepswe's Docker sidecar needs a pod spec on the kubernetes plugin")
-    # The sidecar's procMount: Unmasked is only valid in a pod with its own
-    # user namespace; the API server rejects it otherwise. Pod-wide: it also
-    # applies to container-0, which keeps the GPUs.
-    patch["hostUsers"] = False
-    containers = patch.get("containers") or []
-    job = next((c for c in containers if c.get("name") == "container-0"), None)
+    patch = plugins[0]["kubernetes"].get("podSpecPatch") if plugins else None
+    job = next((c for c in (patch or {}).get("containers") or [] if c.get("name") == "container-0"), None)
     if job is None:
-        sys.exit(f"{path}: deepswe's Docker sidecar needs the container-0 job container")
-    job.setdefault("volumeMounts", []).extend([
-        {"name": "docker-rootless-sock", "mountPath": ROOTLESS_RUNTIME_DIR},
-        {"name": "docker-cli", "mountPath": ROOTLESS_CLI_DIR},
-    ])
+        sys.exit(f"{path}: kvv job deepswe needs the container-0 job container (a Kubernetes plugin step)")
     job.setdefault("env", []).extend([
-        {"name": "DOCKER_HOST", "value": f"unix://{ROOTLESS_RUNTIME_DIR}/docker.sock"},
-        {"name": "DOCKER_CLI_PLUGIN_EXTRA_DIRS", "value": f"{ROOTLESS_CLI_DIR}/cli-plugins"},
-        {"name": "DEEPSWE_DOCKER_HOST_IP", "value": ROOTLESS_GATEWAY},
+        {"name": "DOCKER_HOST", "value": docker_host},
+        {"name": "DEEPSWE_SHARED_DIR", "value": shared_dir},
     ])
-    patch.setdefault("volumes", []).extend([
-        {"name": "docker-rootless-sock", "emptyDir": {}},
-        {"name": "docker-cli", "emptyDir": {}},
-    ])
-    plugin["sidecars"] = [rootless_docker_sidecar()]
 
 
 def load_profiles():
@@ -492,7 +429,7 @@ def make_step(path, data, profiles):
                 route_ecr_image(image, profile), data.get("num_gpus", 1), profile, gpu
             )
         ]
-    apply_rootless_docker(step, data, path)
+    add_deepswe_docker(step, data, path, profile, gpu)
     step_env = {
         k: os.environ[k]
         for k in ("VLLM_IMAGE", "VLLM_IMAGE_CUDA", "VLLM_IMAGE_ROCM",

@@ -3,7 +3,7 @@ steps:
     agents:
       queue: amd-cpu
     env:
-      # Docker-sidecar trial. Upload only the DeepSWE job; the GPU step still
+      # DeepSWE trial. Upload only the DeepSWE job; the GPU step still
       # lands on the MI355 queue from the workload profile.
       WORKLOADS: workloads/kimi_k3_1_pro_mi355x_kvv.yaml
       KVV_JOBS: deepswe

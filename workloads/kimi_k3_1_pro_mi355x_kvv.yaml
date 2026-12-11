@@ -5,12 +5,10 @@
 # KVV judges BEAM with `kimi-k2.6`; here K3.1 Pro judges its own answers,
 # served under that name too, so the BEAM score is not directly comparable to
 # KVV's table.
-# DeepSWE runs on Pier (see lib/run_deepswe.py). Because `deepswe` is in
-# kvv.jobs, this step gets a rootless dockerd sidecar (not privileged, no
-# GPU). vLLM keeps the GPUs in the main container; Pier's containers reach it
-# through the sidecar's gateway. The daemon must see results/ at the same
-# path, and the server binds port 443 (root or CAP_NET_BIND_SERVICE). Only
-# one such workload can run per host.
+# DeepSWE runs on Pier (see lib/run_deepswe.py), which needs Docker. Job pods
+# have none; because `deepswe` is in kvv.jobs, the step is pointed at the
+# profile's shared Docker daemon. The server binds port 443 (root or
+# CAP_NET_BIND_SERVICE). Only one such workload can run per host.
 # Weekly, not nightly. On one node (ROCm nightly dev897, 2026-11-20/23) the
 # jobs before BEAM took about 2.3 hours and beam_generate about 5; beam_judge
 # and DeepSWE are unmeasured. Server env matches kimi_k3_mi355x.
