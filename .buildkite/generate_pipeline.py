@@ -286,6 +286,30 @@ K8S_PLUGINS = {
 }
 
 
+def apply_job_active_deadline(step, data, path):
+    """Set agent-stack-k8s ``jobActiveDeadlineSeconds`` for this step only.
+
+    The controller default (21600s, 6h) kills the Job and Buildkite reports
+    ``agent lost``. A workload opts in with ``job_active_deadline_seconds``;
+    every other step keeps the controller default. This does not change
+    Buildkite's ``timeout_in_minutes``.
+    """
+    if "job_active_deadline_seconds" not in data:
+        return
+    deadline = data["job_active_deadline_seconds"]
+    if isinstance(deadline, bool) or not isinstance(deadline, int) or deadline < 1:
+        sys.exit(f"{path}: job_active_deadline_seconds must be a positive integer")
+    plugins = step.get("plugins") or []
+    if not plugins:
+        # A skipped step never creates a Job, so the deadline has nothing to
+        # attach to. A step that will run without a kubernetes plugin would
+        # drop the field silently.
+        if step.get("skip"):
+            return
+        sys.exit(f"{path}: job_active_deadline_seconds applies only to Kubernetes steps")
+    plugins[0]["kubernetes"]["jobActiveDeadlineSeconds"] = deadline
+
+
 def load_profiles():
     with open(PROFILES_PATH) as f:
         return yaml.safe_load(f)
@@ -357,6 +381,7 @@ def make_step(path, data, profiles):
                 route_ecr_image(image, profile), data.get("num_gpus", 1), profile, gpu
             )
         ]
+    apply_job_active_deadline(step, data, path)
     step_env = {
         k: os.environ[k]
         for k in ("VLLM_IMAGE", "VLLM_IMAGE_CUDA", "VLLM_IMAGE_ROCM",

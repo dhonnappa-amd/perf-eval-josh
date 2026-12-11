@@ -336,6 +336,75 @@ def test_step_retry_is_configurable_per_workload():
     assert step["retry"] == {"automatic": {"limit": 3}}
 
 
+def test_job_active_deadline_is_unset_by_default():
+    """The kubernetes plugin must not raise the controller deadline unless the
+    workload asks. amd_k8s_plugin itself never sets it."""
+    plugin = g.amd_k8s_plugin("img", 8, {}, "MI355X")
+    assert "jobActiveDeadlineSeconds" not in plugin["kubernetes"]
+    with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
+        step = g.make_step(
+            "workloads/test.yaml", {"name": "t", "gpu": "MI355X"}, g.load_profiles()
+        )
+    assert "jobActiveDeadlineSeconds" not in step["plugins"][0]["kubernetes"]
+
+
+def test_job_active_deadline_applies_only_to_the_workload_that_sets_it():
+    """kimi_k3_1_pro_mi355x is the long step; every other workload stays default."""
+    profiles = g.load_profiles()
+    kimi = None
+    with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
+        for workload in g.load_workloads():
+            step = g.make_step(workload["path"], workload["data"], profiles)
+            deadline = (step.get("plugins") or [{}])[0].get("kubernetes", {}).get(
+                "jobActiveDeadlineSeconds"
+            )
+            if workload["data"].get("name") == "kimi_k3_1_pro_mi355x":
+                kimi = deadline
+            else:
+                assert deadline is None, workload["path"]
+    assert kimi == 90000
+
+
+def test_job_active_deadline_rejected_off_kubernetes():
+    try:
+        with build_env():
+            g.make_step(
+                "workloads/test.yaml",
+                {"name": "t", "gpu": "H200", "job_active_deadline_seconds": 90000},
+                g.load_profiles(),
+            )
+    except SystemExit as e:
+        assert "Kubernetes" in str(e)
+        return
+    raise AssertionError("expected SystemExit")
+
+
+def test_job_active_deadline_on_a_skipped_step_is_not_attached():
+    """A platform with no image never creates a Job, so the deadline is unused."""
+    with build_env(VLLM_IMAGE_CUDA="myrepo/vllm:pin"):
+        step = g.make_step(
+            "workloads/test.yaml",
+            {"name": "t", "gpu": "MI355X", "job_active_deadline_seconds": 90000},
+            g.load_profiles(),
+        )
+    assert step["skip"].startswith("no ROCM")
+    assert "plugins" not in step
+
+
+def test_job_active_deadline_rejects_non_positive():
+    try:
+        with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
+            g.make_step(
+                "workloads/test.yaml",
+                {"name": "t", "gpu": "MI355X", "job_active_deadline_seconds": 0},
+                g.load_profiles(),
+            )
+    except SystemExit as e:
+        assert "positive integer" in str(e)
+        return
+    raise AssertionError("expected SystemExit")
+
+
 def test_step_retry_can_be_disabled():
     """A workload can disable retry entirely by setting it to None or False."""
     step = g.make_step(
