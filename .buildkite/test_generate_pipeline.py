@@ -464,6 +464,20 @@ def test_kvv_jobs_override_is_limited_to_jobs_in_the_workload():
     assert step["plugins"][0]["kubernetes"]["sidecars"][0]["name"] == "rootless-docker"
 
 
+def test_kvv_jobs_override_ignores_a_workload_with_no_kvv_block():
+    """The generate step exports KVV_JOBS. A non-KVV step must still be buildable."""
+    os.environ["KVV_JOBS"] = "deepswe"
+    try:
+        with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
+            step = g.make_step(
+                "workloads/test.yaml", {"name": "t", "gpu": "MI355X"}, g.load_profiles()
+            )
+    finally:
+        os.environ.pop("KVV_JOBS", None)
+    assert step.get("env", {}).get("KVV_JOBS") is None
+    assert "sidecars" not in step["plugins"][0]["kubernetes"]
+
+
 def test_kvv_jobs_override_rejects_a_job_the_workload_does_not_list():
     os.environ["KVV_JOBS"] = "deepswe"
     try:
@@ -492,13 +506,16 @@ def test_step_retry_can_be_disabled():
 
 
 def main():
+    # This file runs in the generate step, which exports KVV_JOBS for the
+    # DeepSWE trial. Tests that don't set the pin themselves must not see it.
+    os.environ.pop("KVV_JOBS", None)
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0
     for t in tests:
         try:
             t()
             print(f"ok   {t.__name__}")
-        except AssertionError as e:
+        except (AssertionError, SystemExit) as e:
             failed += 1
             print(f"FAIL {t.__name__}: {e}")
     print(f"\n{len(tests) - failed}/{len(tests)} passed")

@@ -302,8 +302,11 @@ def kvv_jobs_override(data, path):
     """Jobs to run instead of the workload's full ``kvv.jobs`` list.
 
     ``KVV_JOBS`` is a space- or comma-separated subset. Each name has to be in
-    the workload. Unset means run the list as written. A name that is not in
-    the list fails the upload rather than being skipped or replaced.
+    the workload. Unset means run the list as written. A workload with no
+    ``kvv`` block is left alone: the pin is for KVV recipes, and the generate
+    step exports it while its own unit tests build steps that are not KVV.
+    A name that is not in the list fails the upload rather than being skipped
+    or replaced.
     """
     raw = (os.environ.get("KVV_JOBS") or "").strip()
     if not raw:
@@ -312,6 +315,8 @@ def kvv_jobs_override(data, path):
     if not requested:
         return None
     kvv = data.get("kvv")
+    if not kvv:
+        return None
     if not isinstance(kvv, dict) or not isinstance(kvv.get("jobs"), list):
         sys.exit(f"{path}: KVV_JOBS is set but this workload has no kvv.jobs list")
     jobs = kvv["jobs"]
