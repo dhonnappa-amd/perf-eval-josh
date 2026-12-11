@@ -376,6 +376,23 @@ def test_rootless_docker_applies_only_to_the_deepswe_workload():
     assert sidecar["securityContext"]["runAsUser"] == 1000
 
 
+def test_unmasked_procmount_always_comes_with_a_user_namespace():
+    """Kubernetes rejects procMount: Unmasked unless hostUsers is false."""
+    with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
+        step = g.make_step(
+            "workloads/test.yaml",
+            {"name": "t", "gpu": "MI355X", "kvv": {"jobs": ["deepswe"]}},
+            g.load_profiles(),
+        )
+        plain = g.make_step(
+            "workloads/test.yaml", {"name": "t", "gpu": "MI355X"}, g.load_profiles()
+        )
+    k8s = _k8s(step)
+    assert k8s["sidecars"][0]["securityContext"]["procMount"] == "Unmasked"
+    assert k8s["podSpecPatch"]["hostUsers"] is False
+    assert "hostUsers" not in _k8s(plain)["podSpecPatch"], "other steps keep the host user namespace"
+
+
 def test_rootless_docker_leaves_gpus_on_the_job_container():
     with build_env(VLLM_IMAGE_ROCM="vllm/vllm-openai-rocm:nightly"):
         step = g.make_step(

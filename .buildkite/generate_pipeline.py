@@ -397,6 +397,10 @@ def apply_rootless_docker(step, data, path):
     patch = plugin.get("podSpecPatch") or plugin.get("podSpec")
     if not patch:
         sys.exit(f"{path}: deepswe's Docker sidecar needs a pod spec on the kubernetes plugin")
+    # The sidecar's procMount: Unmasked is only valid in a pod with its own
+    # user namespace; the API server rejects it otherwise. Pod-wide: it also
+    # applies to container-0, which keeps the GPUs.
+    patch["hostUsers"] = False
     containers = patch.get("containers") or []
     job = next((c for c in containers if c.get("name") == "container-0"), None)
     if job is None:
