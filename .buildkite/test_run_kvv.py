@@ -181,6 +181,20 @@ class DeepsweDockerTest(unittest.TestCase):
             # What was archived scores the same as the original.
             self.assertEqual(run_deepswe.score(dest, 1)[0]["tasks_run"], 1)
 
+    def test_shared_dir_is_kept_alive_while_the_job_runs(self):
+        """The daemon's reaper treats a job whose heartbeat goes stale as dead."""
+        seen = []
+        original = run_deepswe.run_trials
+        run_deepswe.run_trials = lambda *a: seen.append((a[-2] / run_deepswe.HEARTBEAT).is_file()) or (0, [], {}, [])
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                os.environ["DEEPSWE_SHARED_DIR"] = tmp
+                run_deepswe.run("m", "http://x:443", Path(tmp) / "out", Path(tmp) / "cache", {}, None)
+                self.assertEqual(seen, [True])
+        finally:
+            run_deepswe.run_trials = original
+            os.environ.pop("DEEPSWE_SHARED_DIR", None)
+
     def test_shared_dir_is_per_job_and_removed_afterwards(self):
         seen = []
         original = run_deepswe.run_trials

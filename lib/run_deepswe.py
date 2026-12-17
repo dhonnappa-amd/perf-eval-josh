@@ -31,6 +31,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -51,6 +52,11 @@ PREFLIGHT_IMAGE = "ubuntu:24.04"
 # The vLLM image has no Docker client. The dockerd pod puts its own docker CLI and
 # compose plugin in this directory of the shared volume (rocOps: dockerd/deployment.yaml).
 DOCKER_CLI_DIR = "docker-cli"
+# A job killed mid-run leaves its containers on the shared daemon. The daemon's reaper
+# (rocOps: dockerd/reaper-configmap.yaml) removes a job's containers and directory once
+# this file in it has not been touched for 5 minutes.
+HEARTBEAT = ".heartbeat"
+HEARTBEAT_SECONDS = 30
 INFRA = ("Docker compose command failed", "429 Too Many Requests")
 DONE = ".perf-eval-complete"
 ADAPTER_DIR = Path(__file__).resolve().parent / "deepswe"
@@ -219,6 +225,24 @@ def score(job_dir: Path, expected: int) -> tuple[dict, list[str]]:
     return result, problems
 
 
+def keep_alive(jobs: Path):
+    """Touch jobs/HEARTBEAT now and every HEARTBEAT_SECONDS; returns the function that stops it."""
+    done = threading.Event()
+    (jobs / HEARTBEAT).touch()
+
+    def beat():
+        while not done.wait(HEARTBEAT_SECONDS):
+            (jobs / HEARTBEAT).touch()
+
+    thread = threading.Thread(target=beat, daemon=True)
+    thread.start()
+
+    def stop():
+        done.set()
+        thread.join()
+    return stop
+
+
 def run(model: str, base_url: str, out_dir: Path, cache: Path, env: dict,
         run_job) -> tuple[int, list[str], dict, list[str]]:
     """Set up, preflight, run every task with Pier, score. Returns
@@ -229,10 +253,12 @@ def run(model: str, base_url: str, out_dir: Path, cache: Path, env: dict,
             if shared else out_dir / "pier")
     shutil.rmtree(jobs, ignore_errors=True)
     jobs.mkdir(parents=True)
+    stop = keep_alive(jobs) if shared else None
     try:
         return run_trials(model, base_url, out_dir, cache, env, run_job, jobs, subset)
     finally:
         if shared:
+            stop()
             shutil.rmtree(jobs, ignore_errors=True)
 
 
